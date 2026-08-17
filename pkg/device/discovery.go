@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/boa-z/quectel-qmi-go/pkg/manager"
-	"github.com/boa-z/quectel-qmi-go/pkg/qmi"
+	"github.com/travislee89/quectel-qmi-go/pkg/manager"
+	"github.com/travislee89/quectel-qmi-go/pkg/qmi"
 )
 
 func init() {
