@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -54,7 +55,7 @@ func TestOpenProxyTransportRetriesUntilContextDeadline(t *testing.T) {
 		attempts++
 		return nil, errors.New("proxy socket not ready")
 	}
-	startProxyProcessHook = func(string) error {
+	startProxyProcessHook = func(string, ClientOptions) error {
 		starts++
 		return nil
 	}
@@ -105,7 +106,7 @@ func TestOpenProxyTransportRetriesUntilProxyIsReady(t *testing.T) {
 		serverConn = conn
 		return clientConn, nil
 	}
-	startProxyProcessHook = func(string) error {
+	startProxyProcessHook = func(string, ClientOptions) error {
 		starts++
 		return nil
 	}
@@ -130,5 +131,47 @@ func TestOpenProxyTransportRetriesUntilProxyIsReady(t *testing.T) {
 	}
 	if attempts != 4 {
 		t.Fatalf("dial attempts=%d, want 4", attempts)
+	}
+}
+
+func TestStartProxyProcessReapsAndReportsExit(t *testing.T) {
+	proxyExecutable := filepath.Join(t.TempDir(), "qmi-proxy")
+	if err := os.WriteFile(proxyExecutable, []byte("#!/bin/sh\necho boom >&2\nexit 3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	type exitInfo struct {
+		pid    int
+		err    error
+		stderr string
+	}
+	exited := make(chan exitInfo, 1)
+	oldHook := proxyExitHook
+	proxyExitHook = func(_ ClientOptions, pid int, err error, stderr string) {
+		exited <- exitInfo{pid, err, stderr}
+	}
+	t.Cleanup(func() { proxyExitHook = oldHook })
+
+	if err := startProxyProcess(proxyExecutable, ClientOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-exited:
+		if got.err == nil || got.stderr != "boom\n" {
+			t.Fatalf("exit err=%v stderr=%q, want exit status 3 and boom", got.err, got.stderr)
+		}
+		if _, err := os.Stat(filepath.Join("/proc", strconv.Itoa(got.pid))); !os.IsNotExist(err) {
+			t.Fatalf("qmi-proxy pid %d was not reaped: stat err=%v", got.pid, err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("qmi-proxy exit was not observed")
+	}
+}
+
+func TestTailBufferKeepsOnlyLastBytes(t *testing.T) {
+	b := &tailBuffer{limit: 4}
+	_, _ = b.Write([]byte("abc"))
+	_, _ = b.Write([]byte("defg"))
+	if got := b.String(); got != "defg" {
+		t.Fatalf("tail=%q, want defg", got)
 	}
 }

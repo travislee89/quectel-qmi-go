@@ -182,8 +182,11 @@ type Manager struct {
 
 	// Event handling
 	// Event handling / 事件处理
-	ctx     context.Context
-	cancel  context.CancelFunc
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	// start 非空表示 StartCoreContext 正在进行；Stop 通过它取消启动并等待其退出。
+	start   *coreStartAttempt
 	wg      sync.WaitGroup
 	eventCh chan internalEvent
 	events  *EventEmitter // External event callbacks / 外部事件回调
@@ -541,19 +544,62 @@ func (m *Manager) StartCore() error {
 	return m.StartCoreContext(context.Background())
 }
 
+// ErrStoppedDuringStart is returned by StartCoreContext when Stop was called while
+// the core was still starting. Everything opened by that start has been released.
+var ErrStoppedDuringStart = errors.New("manager stopped during start")
+
+// coreStartAttempt 描述一次进行中的 StartCoreContext。
+type coreStartAttempt struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
+	stopped bool // 由 Manager.mu 保护
+}
+
+// abortStart 取消进行中的启动并等待其退出，使后续清理能看到启动期间打开的全部资源。
+func (m *Manager) abortStart() {
+	m.mu.Lock()
+	start := m.start
+	if start != nil {
+		start.stopped = true
+	}
+	m.mu.Unlock()
+	if start == nil {
+		return
+	}
+	start.cancel()
+	<-start.done
+}
+
+func (m *Manager) startAborted(start *coreStartAttempt) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return start.stopped
+}
+
 // StartCoreContext initializes the QMI core services without starting a data call.
 func (m *Manager) StartCoreContext(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	m.mu.Lock()
-	if m.coreReady || m.state != StateDisconnected {
+	if m.start != nil || m.coreReady || m.state != StateDisconnected {
 		m.mu.Unlock()
 		return fmt.Errorf("manager already started")
 	}
+	ctx, cancelStart := context.WithCancel(ctx)
+	start := &coreStartAttempt{ctx: ctx, cancel: cancelStart, done: make(chan struct{})}
+	m.start = start
 	m.state = StateConnecting
 	m.desiredConnection = false
 	m.mu.Unlock()
+	defer func() {
+		cancelStart()
+		m.mu.Lock()
+		m.start = nil
+		m.mu.Unlock()
+		close(start.done)
+	}()
 
 	openErr := error(nil)
 	if m.openClientAndAllocateServicesHook != nil {
@@ -564,6 +610,9 @@ func (m *Manager) StartCoreContext(ctx context.Context) error {
 	if openErr != nil {
 		m.cleanup()
 		m.setState(StateDisconnected)
+		if m.startAborted(start) {
+			return ErrStoppedDuringStart
+		}
 		return openErr
 	}
 	m.mu.Lock()
@@ -574,6 +623,13 @@ func (m *Manager) StartCoreContext(ctx context.Context) error {
 	if err := m.checkSIM(); err != nil {
 		m.log.WithError(err).Warn("SIM check failed")
 		// Continue anyway - might work / 继续尝试，也许能工作
+	}
+
+	// 打开控制口或查询 SIM 期间被 Stop：立即释放，不能留下无人持有的 client。
+	if m.startAborted(start) {
+		m.cleanup()
+		m.setState(StateDisconnected)
+		return ErrStoppedDuringStart
 	}
 
 	// Start event loop / 启动事件循环
@@ -597,6 +653,8 @@ func (m *Manager) StartCoreContext(ctx context.Context) error {
 
 // Stop gracefully stops the connection manager / Stop 优雅停止连接管理器
 func (m *Manager) Stop() error {
+	m.abortStart()
+
 	m.mu.Lock()
 	wasStopping := m.state == StateStopping
 	wasInactive := !m.coreReady && m.state == StateDisconnected
@@ -2662,6 +2720,18 @@ func (m *Manager) checkSIM() error {
 	var err error
 	ctx, cancel := m.opContext(m.cfg.Timeouts.SIMCheck)
 	defer cancel()
+	m.mu.RLock()
+	start := m.start
+	m.mu.RUnlock()
+	if start != nil {
+		// 启动期的 SIM 查询随 Stop 一起取消，但不受调用方启动预算约束
+		stop := context.AfterFunc(start.ctx, func() {
+			if m.startAborted(start) {
+				cancel()
+			}
+		})
+		defer stop()
+	}
 
 	// Try UIM service first (modern modems) / 优先尝试UIM服务 (现代modem)
 	if m.uim != nil {
